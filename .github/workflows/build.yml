@@ -10,17 +10,17 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with: { fetch-depth: 0 }
 
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: |
             8.0.x
             9.0.x
             10.0.x
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: ~/.nuget/packages
           key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', 'src/*.targets', 'Directory.Build.props') }}
@@ -30,19 +30,21 @@ jobs:
         id: version
         run: echo "version=$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' Directory.Build.props | head -1)" >> "$GITHUB_OUTPUT"
 
-      # Pushing main without a version bump would otherwise replace a published release's zips
-      # and notes, leaving the Jellyfin repository's checksum for it wrong.
-      - name: Refuse to overwrite a published release
+      # A push without a version bump (CI, docs, comments) still builds and tests, but must not
+      # replace a published release's zips and notes: the Jellyfin repository's checksum would go wrong.
+      - name: Check for a published release
+        id: guard
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           v="${{ steps.version.outputs.version }}"
           if [ "$(gh release view "$v" --json isDraft -q .isDraft 2>/dev/null)" = "false" ]; then
-            echo "::error::Release $v is already published. Bump the version before pushing to main."
-            exit 1
+            echo "::notice::Release $v is already published; building and testing only, no release."
+            echo "published=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Extract changelog section
+        if: steps.guard.outputs.published != 'true'
         run: |
           scripts/release-notes.sh "${{ steps.version.outputs.version }}" > release-notes.md
           test -s release-notes.md || { echo "no changelog section"; exit 1; }
@@ -59,6 +61,7 @@ jobs:
         run: dotnet tests/AniMetaPlus.Tests/bin/Release/net10.0/AniMetaPlus.Tests.dll
 
       - name: Package
+        if: steps.guard.outputs.published != 'true'
         run: |
           v="${{ steps.version.outputs.version }}"
           mkdir -p dist/emby/AniMetaPlus dist/jellyfin/AniMetaPlus
@@ -70,7 +73,8 @@ jobs:
           (cd dist/jellyfin && zip -r "../AniMetaPlus-Jellyfin-v$v.zip" AniMetaPlus)
 
       - name: Draft release
-        uses: softprops/action-gh-release@v2
+        if: steps.guard.outputs.published != 'true'
+        uses: softprops/action-gh-release@v3
         with:
           draft: true
           tag_name: ${{ steps.version.outputs.version }}
