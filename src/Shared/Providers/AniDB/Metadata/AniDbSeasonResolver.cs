@@ -789,7 +789,7 @@ internal static partial class AniDbSeasonResolver
                 && !CarriesOver(entryEpisodeCount - consumedInEntry, seasons[index + 1].EpisodeCount))
             {
                 logger.LogInformation(
-                    "Season {SeasonNumber} of AniDB series {SeriesId} stops {Left} episodes before the end of anime {AnimeId}. Too few are left to fill season {NextSeason}, so they are taken as missing from the library and season {NextSeason} starts with the next entry",
+                    "Season {SeasonNumber} of AniDB series {SeriesId} stops {Left} episodes before the end of anime {AnimeId}. Too few are left to fill season {NextSeason}, so they are taken as missing from the library and that season starts with the next entry",
                     season.Number,
                     seriesId,
                     entryEpisodeCount - consumedInEntry,

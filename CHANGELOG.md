@@ -4,6 +4,11 @@ All notable changes to AniMeta+ are documented here. The format follows Keep a C
 
 ## [Unreleased]
 
+## [2.25.1] — 2026-11-28
+
+### Fixed
+- The log line for a season that stops short of its AniDB entry's end shows all its values
+
 ## [2.25.0] — 2026-10-26
 
 ### Changed

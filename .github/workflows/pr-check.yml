@@ -13,16 +13,16 @@ jobs:
     if: github.event.action != 'closed'
     runs-on: ubuntu-latest   # same as the release workflow's Linux job (cache key)
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v6
         with:
           dotnet-version: |
             8.0.x
             9.0.x
             10.0.x
 
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         with:
           path: ~/.nuget/packages
           key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', 'src/*.targets', 'Directory.Build.props') }}
