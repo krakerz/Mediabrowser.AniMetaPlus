@@ -5,26 +5,76 @@ on:
     paths-ignore: [README.md, CHANGELOG.md, LICENSE, .gitignore, docs/**]
   workflow_dispatch:
 permissions:
-  contents: write
+  contents: read
 jobs:
-  build:
+  # Looks for a successful PR check run from this repo that built exactly this
+  # tree. Found -> release reuses its artifacts; not found -> build below.
+  find-build:
     runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      tree: ${{ steps.tree.outputs.tree }}
+      run-id: ${{ steps.lookup.outputs.run-id }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: tree
+        run: echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+      - id: lookup
+        name: Find a reusable PR build
+        if: github.event_name == 'push'   # workflow_dispatch always builds
+        continue-on-error: true           # any API trouble -> fall back to building
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TREE: ${{ steps.tree.outputs.tree }}
+          NEEDED: build-linux             # space-separated artifact prefixes the release needs
+        run: |
+          repo="repos/$GITHUB_REPOSITORY"
+          first="${NEEDED%% *}"
+          # Same-repo runs only: a fork PR's run lives in this repo but runs the
+          # fork's workflow file, so it could upload any artifact name.
+          runs=$(gh api "$repo/actions/artifacts?name=$first-$TREE&per_page=100" --jq \
+            '[.artifacts[] | select(.expired == false and .workflow_run.head_repository_id == .workflow_run.repository_id) | .workflow_run.id] | unique | reverse | .[]')
+          for id in $runs; do
+            ok=$(gh api "$repo/actions/runs/$id" --jq \
+              '.event == "pull_request" and .conclusion == "success" and (.path | startswith(".github/workflows/pr-check.yml")) and .head_repository.full_name == .repository.full_name')
+            [ "$ok" = true ] || continue
+            have=$(gh api "$repo/actions/runs/$id/artifacts?per_page=100" --jq '[.artifacts[] | select(.expired == false) | .name]')
+            complete=true
+            for n in $NEEDED; do
+              jq -e --arg n "$n-$TREE" 'any(.[]; . == $n)' <<<"$have" >/dev/null || complete=false
+            done
+            if [ "$complete" = true ]; then
+              echo "::notice::Reusing build from run $id ($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$id), tree $TREE"
+              echo "run-id=$id" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo "::notice::No reusable PR build for tree $TREE; building"
+
+  build:
+    needs: find-build
+    if: needs.find-build.outputs.run-id == ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci-build.yml
+    with:
+      save-cache: true
+
+  release:
+    needs: [find-build, build]
+    if: >-
+      ${{ !cancelled() && needs.find-build.result == 'success' &&
+          (needs.build.result == 'success' ||
+           (needs.build.result == 'skipped' && needs.find-build.outputs.run-id != '')) }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
     steps:
       - uses: actions/checkout@v7
         with: { fetch-depth: 0 }
-
-      - uses: actions/setup-dotnet@v6
-        with:
-          dotnet-version: |
-            8.0.x
-            9.0.x
-            10.0.x
-
-      - uses: actions/cache@v6
-        with:
-          path: ~/.nuget/packages
-          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', 'src/*.targets', 'Directory.Build.props') }}
-          restore-keys: nuget-${{ runner.os }}-
 
       - name: Resolve version
         id: version
@@ -39,9 +89,29 @@ jobs:
         run: |
           v="${{ steps.version.outputs.version }}"
           if [ "$(gh release view "$v" --json isDraft -q .isDraft 2>/dev/null)" = "false" ]; then
-            echo "::notice::Release $v is already published; building and testing only, no release."
+            echo "::notice::Release $v is already published; built and tested only, no release."
             echo "published=true" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Download the PR build
+        if: steps.guard.outputs.published != 'true' && needs.find-build.outputs.run-id != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: build-linux-${{ needs.find-build.outputs.tree }}
+          path: bundle
+          run-id: ${{ needs.find-build.outputs.run-id }}
+          github-token: ${{ github.token }}
+
+      - name: Download this run's build
+        if: steps.guard.outputs.published != 'true' && needs.find-build.outputs.run-id == ''
+        uses: actions/download-artifact@v8
+        with:
+          name: build-linux-${{ needs.find-build.outputs.tree }}
+          path: bundle
+
+      - name: Check the bundle is there
+        if: steps.guard.outputs.published != 'true'
+        run: test -f bundle/bundle.tar.gz
 
       - name: Extract changelog section
         if: steps.guard.outputs.published != 'true'
@@ -54,21 +124,12 @@ jobs:
             echo "[Full changelog](${{ github.server_url }}/${{ github.repository }}/blob/main/CHANGELOG.md)"
           } >> release-notes.md
 
-      - name: Build
-        run: dotnet build AniMetaPlus.slnx -c Release
-
-      - name: Test
-        run: dotnet tests/AniMetaPlus.Tests/bin/Release/net10.0/AniMetaPlus.Tests.dll
-
       - name: Package
         if: steps.guard.outputs.published != 'true'
         run: |
           v="${{ steps.version.outputs.version }}"
-          mkdir -p dist/emby/AniMetaPlus dist/jellyfin/AniMetaPlus
-          cp src/AniMetaPlus.Emby/bin/Release/net8.0/merged/AniMetaPlus.dll dist/emby/AniMetaPlus/
-          cp packaging/INSTALL-emby.txt dist/emby/AniMetaPlus/INSTALL.txt
-          cp src/AniMetaPlus.Jellyfin/bin/Release/net9.0/merged/AniMetaPlus.dll dist/jellyfin/AniMetaPlus/
-          cp packaging/INSTALL-jellyfin.txt dist/jellyfin/AniMetaPlus/INSTALL.txt
+          mkdir dist
+          tar -xzf bundle/bundle.tar.gz -C dist
           (cd dist/emby && zip -r "../AniMetaPlus-Emby-v$v.zip" AniMetaPlus)
           (cd dist/jellyfin && zip -r "../AniMetaPlus-Jellyfin-v$v.zip" AniMetaPlus)
 
@@ -83,3 +144,17 @@ jobs:
           files: |
             dist/AniMetaPlus-Emby-v${{ steps.version.outputs.version }}.zip
             dist/AniMetaPlus-Jellyfin-v${{ steps.version.outputs.version }}.zip
+
+  # PRs only restore main's cache. When main reused a PR build it compiled
+  # nothing, so refresh the NuGet cache here, but only if its key is missing
+  # (csproj/props files changed). Not needed by release.
+  warm-cache:
+    needs: find-build
+    if: needs.find-build.outputs.run-id != ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci-build.yml
+    with:
+      save-cache: true
+      upload: false
+      skip-if-cached: true

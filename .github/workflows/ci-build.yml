@@ -1,0 +1,96 @@
+name: CI build
+# Called by pr-check.yml (every PR push) and build.yml (fallback build and cache
+# warm-up on main): one definition, so a PR builds exactly what a release ships.
+on:
+  workflow_call:
+    inputs:
+      save-cache:
+        description: Save the NuGet cache (main only; PRs never save)
+        type: boolean
+        default: false
+      upload:
+        description: Upload the plugin bundles as build-linux-<tree>
+        type: boolean
+        default: true
+      skip-if-cached:
+        description: Probe the NuGet cache key first and skip everything on a hit (cache warm-up)
+        type: boolean
+        default: false
+
+jobs:
+  probe:
+    if: inputs.skip-if-cached
+    runs-on: ubuntu-latest
+    outputs:
+      cache-hit: ${{ steps.cache.outputs.cache-hit }}
+    steps:
+      - uses: actions/checkout@v7
+      # No packages.lock.json, so the marker is the NuGet cache key itself (same
+      # key as the build job below, exact match only)
+      - id: cache
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', 'src/*.targets', 'Directory.Build.props') }}
+          lookup-only: true
+
+  linux:
+    needs: probe
+    # runs when probe is skipped (normal builds) or missed
+    if: ${{ !cancelled() && needs.probe.outputs.cache-hit != 'true' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: |
+            8.0.x
+            9.0.x
+            10.0.x
+
+      # No packages.lock.json, so setup-dotnet's built-in cache can't key on it.
+      # Restore always, save only from main's builds (PRs never write caches).
+      - name: Cache NuGet packages
+        id: nuget
+        uses: actions/cache/restore@v6
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', 'src/*.targets', 'Directory.Build.props') }}
+          restore-keys: nuget-${{ runner.os }}-
+
+      - name: Build
+        run: dotnet build AniMetaPlus.slnx -c Release
+
+      - name: Test
+        run: dotnet tests/AniMetaPlus.Tests/bin/Release/net10.0/AniMetaPlus.Tests.dll
+
+      - name: Save NuGet cache
+        if: inputs.save-cache && steps.nuget.outputs.cache-hit != 'true'
+        continue-on-error: true   # a failed cache save never fails the build
+        uses: actions/cache/save@v6
+        with:
+          path: ~/.nuget/packages
+          key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', 'src/*.targets', 'Directory.Build.props') }}
+
+      # One tar of both plugin folders; build.yml's release job makes the zips
+      # (the version is not needed here, so the tar has a fixed name).
+      - name: Assemble release bundle
+        id: bundle
+        if: inputs.upload
+        run: |
+          mkdir -p dist/emby/AniMetaPlus dist/jellyfin/AniMetaPlus
+          cp src/AniMetaPlus.Emby/bin/Release/net8.0/merged/AniMetaPlus.dll dist/emby/AniMetaPlus/
+          cp packaging/INSTALL-emby.txt dist/emby/AniMetaPlus/INSTALL.txt
+          cp src/AniMetaPlus.Jellyfin/bin/Release/net9.0/merged/AniMetaPlus.dll dist/jellyfin/AniMetaPlus/
+          cp packaging/INSTALL-jellyfin.txt dist/jellyfin/AniMetaPlus/INSTALL.txt
+          tar -czf bundle.tar.gz -C dist emby jellyfin
+          echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+
+      - if: inputs.upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-linux-${{ steps.bundle.outputs.tree }}
+          path: bundle.tar.gz
+          retention-days: 7
+          if-no-files-found: error
